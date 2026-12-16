@@ -422,9 +422,11 @@ export function apply(ctx, options = {}) {
     return next()
   }
 
+  // Prepend: an answerer later in this waterfall may claim the request without
+  // calling next(). Our reminder must run before it, then pass the request on.
   ctx.on('approval/request', handleAttention('approval', request =>
-    approvalDetailOf(request, state.language ?? 'en')))
-  ctx.on('user-questions/request', handleAttention('question', questionDetailOf))
+    approvalDetailOf(request, state.language ?? 'en')), { global: true, prepend: true })
+  ctx.on('user-questions/request', handleAttention('question', questionDetailOf), { global: true, prepend: true })
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',

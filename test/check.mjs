@@ -114,13 +114,14 @@ try {
   process.env.DSH_HOME = tmp
   const routes = new Map()
   const listeners = new Map()
+  const listenerOptions = new Map()
   const sent = []
   const fakeSend = async (title, body, options) => {
     sent.push({ title, body, options })
     return 'stub'
   }
   const ctx = {
-    on(event, listener) { listeners.set(event, listener) },
+    on(event, listener, options) { listeners.set(event, listener); listenerOptions.set(event, options) },
     effect(fn) { fn() },
     webServer: { register(route) { routes.set(route.path, route); return () => {} } },
     get(name) { return name === 'sessionTitle' ? { get: () => ({ title: 'Мой чат' }) } : undefined },
@@ -128,6 +129,8 @@ try {
   apply(ctx, { sendNotification: fakeSend })
   assert.equal(typeof listeners.get('approval/request'), 'function')
   assert.equal(typeof listeners.get('user-questions/request'), 'function')
+  assert.equal(listenerOptions.get('approval/request')?.prepend, true)
+  assert.equal(listenerOptions.get('user-questions/request')?.prepend, true)
   assert.deepEqual([...routes.keys()].sort(), ['/api/finish-notify/click', '/api/finish-notify/config', '/api/finish-notify/test'])
   listeners.get('session/event')({ id: 's1', header: {} }, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
   listeners.get('session/event')({ id: 's2', header: { origin: 'subagent' } }, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
