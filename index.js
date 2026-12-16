@@ -30,6 +30,9 @@ const MAC_HELPER_PATH = fileURLToPath(new URL(
   './macos/DSH Finish Notify.app/Contents/MacOS/dsh-finish-notify',
   import.meta.url,
 ))
+const WINDOWS_TOAST_SCRIPT_PATH = fileURLToPath(new URL('./windows/show-toast.ps1', import.meta.url))
+const WINDOWS_CLICK_HELPER_PATH = fileURLToPath(new URL('./windows/DSHFinishNotifyClick.exe', import.meta.url))
+const WINDOWS_CLICK_SCHEME = 'dsh-finish-notify'
 
 /** Spoken copy for the only two Locale ids DSH itself is sure to ship. */
 const END_LABELS = {
@@ -145,38 +148,23 @@ export function pickLanguage(value) {
   return Object.keys(END_LABELS).find(id => lang === id || lang.startsWith(`${id}-`)) ?? 'en'
 }
 
-/** Our own AUMID for a Windows toast; registered per user on first use. */
-const WINDOWS_APP_ID = 'DeepSeekHarness.FinishNotify'
-
 /**
- * A PowerShell 5 snippet that registers the per-user AUMID once, then shows a
- * plain two-line toast. Text travels through the environment, never through
- * the script source, so session titles cannot inject PowerShell code.
+ * URI a Windows toast activates when clicked. It carries only the Session id;
+ * the click helper adds the click time and writes the same hand-off document
+ * the macOS helper writes. Without a Session (the test notification) a click
+ * only brings DSH forward.
  */
-const WINDOWS_TOAST_SCRIPT = [
-  "$ErrorActionPreference = 'Stop'",
-  '[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null',
-  '[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null',
-  `$appId = '${WINDOWS_APP_ID}'`,
-  "$key = 'HKCU:\\Software\\Classes\\AppUserModelId\\' + $appId",
-  'if (-not (Test-Path -LiteralPath $key)) {',
-  '  New-Item -Path $key -Force | Out-Null',
-  "  New-ItemProperty -LiteralPath $key -Name DisplayName -Value 'DeepSeek Harness' -PropertyType String -Force | Out-Null",
-  '}',
-  '$title = [System.Security.SecurityElement]::Escape($env:DSH_FINISH_NOTIFY_TITLE)',
-  '$body = [System.Security.SecurityElement]::Escape($env:DSH_FINISH_NOTIFY_BODY)',
-  "$xmlText = '<toast duration=\"short\"><visual><binding template=\"ToastText02\"><text id=\"1\">' + $title + '</text><text id=\"2\">' + $body + '</text></binding></visual></toast>'",
-  '$xml = New-Object Windows.Data.Xml.Dom.XmlDocument',
-  '$xml.LoadXml($xmlText)',
-  '$toast = [Windows.UI.Notifications.ToastNotification]::new($xml)',
-  '[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show($toast)',
-].join('\r\n')
+export function windowsLaunchUrl(sessionId) {
+  const base = `${WINDOWS_CLICK_SCHEME}://open`
+  const id = typeof sessionId === 'string' ? sessionId.trim() : ''
+  return id === '' ? base : `${base}?session=${encodeURIComponent(id)}`
+}
 
 /**
  * Show a native notification on the current operating system.
  * @param {string} title - bold summary line.
  * @param {string} body - second line, never markup.
- * @param {{platform?: string, execFile?: Function, env?: Record<string, string>, sessionId?: string, clickFile?: string}} [options] - test seams.
+ * @param {{platform?: string, execFile?: Function, env?: Record<string, string>, sessionId?: string, clickFile?: string, windowsClickHelperPath?: string, windowsToastScriptPath?: string}} [options] - test seams.
  * @returns {Promise<string>} the delivery channel that accepted the request.
  */
 export async function sendSystemNotification(title, body, options = {}) {
@@ -219,10 +207,16 @@ export async function sendSystemNotification(title, body, options = {}) {
   }
 
   if (platform === 'win32') {
-    const encoded = Buffer.from(WINDOWS_TOAST_SCRIPT, 'utf16le').toString('base64')
+    // Clicking the toast activates our per-user URI scheme. Windows starts the
+    // small helper, which records the clicked Session and opens dsh://open to
+    // restore DSH. `-File` is passed as its own argv entry, so spaces in the
+    // installed plugin path need no shell quoting.
+    const helper = options.windowsClickHelperPath ?? WINDOWS_CLICK_HELPER_PATH
+    const toastScript = options.windowsToastScriptPath ?? WINDOWS_TOAST_SCRIPT_PATH
+    const handoffFile = options.clickFile ?? clickFilePath()
     await run('powershell.exe', [
       '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
-      '-EncodedCommand', encoded,
+      '-File', toastScript,
     ], {
       timeout: 30000,
       windowsHide: true,
@@ -232,6 +226,9 @@ export async function sendSystemNotification(title, body, options = {}) {
         ...options.env,
         DSH_FINISH_NOTIFY_TITLE: cleanTitle,
         DSH_FINISH_NOTIFY_BODY: cleanBody,
+        DSH_FINISH_NOTIFY_LAUNCH: windowsLaunchUrl(options.sessionId),
+        DSH_FINISH_NOTIFY_HELPER: helper,
+        DSH_FINISH_NOTIFY_CLICK_FILE: handoffFile,
       },
     })
     return 'windows-toast'

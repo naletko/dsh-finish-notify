@@ -1,14 +1,22 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { EventEmitter } from 'node:events'
+import { fileURLToPath } from 'node:url'
 import {
   apply, clickFilePath, configFilePath, isLocalRequest, noticeForTurnEnd, pickLanguage, readConfig,
-  sendSystemNotification, sessionTitleOf, writeConfig,
+  sendSystemNotification, sessionTitleOf, windowsLaunchUrl, writeConfig,
 } from '../index.js'
 
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-finish-notify-test-'))
+const windowsToastScriptPath = fileURLToPath(new URL('../windows/show-toast.ps1', import.meta.url))
+const windowsHelperPath = fileURLToPath(new URL('../windows/DSHFinishNotifyClick.exe', import.meta.url))
+// Keep the Windows helper's hand-off directory on the repository's volume so
+// the repository check also works inside a Windows workspace sandbox, whose
+// child processes may not be allowed to create files in the system TEMP.
+const tmpParent = process.platform === 'win32' ? path.dirname(fileURLToPath(import.meta.url)) : os.tmpdir()
+const tmp = fs.mkdtempSync(path.join(tmpParent, 'dsh-finish-notify-test-'))
 try {
   assert.equal(readConfig(path.join(tmp, 'missing.json')).enabled, true)
   writeConfig(configFilePath({ DSH_HOME: tmp }), { enabled: false, language: 'ru' })
@@ -35,7 +43,7 @@ try {
   assert.equal(await sendSystemNotification('T', 'B', {
     platform: 'darwin', execFile: fakeExec, sessionId: 'session-123', clickFile: '/tmp/click.json',
   }), 'mac-helper')
-  assert.match(calls[0].command, /DSH Finish Notify\.app\/Contents\/MacOS\/dsh-finish-notify$/)
+  assert.match(calls[0].command.replaceAll('\\', '/'), /DSH Finish Notify\.app\/Contents\/MacOS\/dsh-finish-notify$/)
   assert.deepEqual(calls[0].args.slice(0, 4), ['--title', 'T', '--body', 'B'])
   assert.deepEqual(calls[0].args.slice(4, 8), ['--session', 'session-123', '--click-file', '/tmp/click.json'])
   assert.deepEqual(calls[0].args.slice(-2), ['--open', 'dsh://open'])
@@ -54,15 +62,32 @@ try {
   assert.equal(calls[1].command, 'notify-send')
   assert.deepEqual(calls[1].args.slice(-2), ['T', 'B'])
 
-  await sendSystemNotification('ZZTITLE', 'ZZBODY', { platform: 'win32', execFile: fakeExec })
+  assert.equal(windowsLaunchUrl(), 'dsh-finish-notify://open')
+  assert.equal(windowsLaunchUrl('session-123'), 'dsh-finish-notify://open?session=session-123')
+  assert.equal(windowsLaunchUrl('a b'), 'dsh-finish-notify://open?session=a%20b')
+
+  const windowsClickFile = path.join(tmp, 'click file from toast.json')
+  await sendSystemNotification('ZZTITLE', 'ZZBODY', {
+    platform: 'win32', execFile: fakeExec, sessionId: 'session-123', clickFile: windowsClickFile,
+  })
   const win = calls[2]
   assert.equal(win.command, 'powershell.exe')
-  const encoded = win.args[win.args.indexOf('-EncodedCommand') + 1]
-  const decoded = Buffer.from(encoded, 'base64').toString('utf16le')
-  assert.match(decoded, /ToastNotificationManager/)
-  assert.equal(decoded.includes('ZZTITLE') || decoded.includes('ZZBODY'), false, 'notification text must travel through the environment')
+  assert.equal(win.args[win.args.indexOf('-File') + 1], windowsToastScriptPath)
+  assert.equal(win.args.includes('ZZTITLE') || win.args.includes('ZZBODY'), false, 'notification text must travel through the environment')
   assert.equal(win.options.env.DSH_FINISH_NOTIFY_TITLE, 'ZZTITLE')
   assert.equal(win.options.env.DSH_FINISH_NOTIFY_BODY, 'ZZBODY')
+  assert.equal(win.options.env.DSH_FINISH_NOTIFY_LAUNCH, 'dsh-finish-notify://open?session=session-123')
+  assert.equal(win.options.env.DSH_FINISH_NOTIFY_HELPER, windowsHelperPath)
+  assert.equal(win.options.env.DSH_FINISH_NOTIFY_CLICK_FILE, windowsClickFile)
+
+  const toastSource = fs.readFileSync(windowsToastScriptPath, 'utf8')
+  assert.match(toastSource, /activationType="protocol"/)
+  assert.match(toastSource, /launch="' \+ \$launchXml/)
+  assert.match(toastSource, /'URL Protocol'/)
+  assert.match(toastSource, /'HKCU:\\Software\\Classes\\dsh-finish-notify'/)
+  assert.match(toastSource, /"%1"/)
+  assert.match(toastSource, /CreateToastNotifier\(\$appId\)\.Show\(\$toast\)/)
+  assert.ok(fs.statSync(windowsHelperPath).size > 1000, 'the compiled Windows click helper must ship with the plugin')
 
   assert.equal(isLocalRequest({ socket: { remoteAddress: '127.0.0.1' }, headers: { host: '127.0.0.1:64444' } }), true)
   assert.equal(isLocalRequest({ socket: { remoteAddress: '::1' }, headers: { host: '[::1]:64444' } }), true)
@@ -121,7 +146,30 @@ try {
   assert.equal(readConfig(path.join(tmp, 'dsh-finish-notify.json')).language, 'ru')
 
   // A notification click leaves a fresh Session id; one read consumes it.
-  fs.writeFileSync(clickFilePath(), JSON.stringify({ sessionId: 'session-clicked', at: Date.now() }))
+  // On Windows, exercise the real compiled protocol helper, including a
+  // hand-off path with spaces.
+  if (process.platform === 'win32') {
+    const open = 'dsh-finish-notify://open'
+    const runHelper = (url) => spawnSync(windowsHelperPath, [clickFilePath(), url], {
+      env: { ...process.env, DSH_FINISH_NOTIFY_NO_OPEN: '1' },
+      encoding: 'utf8',
+      timeout: 10000,
+      windowsHide: true,
+    })
+    let helperRun = runHelper(`${open}?session=${encodeURIComponent('..\\not-a-session')}`)
+    assert.equal(helperRun.status, 0, helperRun.stderr)
+    assert.equal(fs.existsSync(clickFilePath()), false, 'an invalid Session id must not be written')
+    helperRun = runHelper(open)
+    assert.equal(helperRun.status, 0, helperRun.stderr)
+    assert.equal(fs.existsSync(clickFilePath()), false, 'a notification without a Session only opens DSH')
+    helperRun = runHelper(`${open}?session=session-clicked`)
+    assert.equal(helperRun.status, 0, helperRun.stderr)
+    const handoff = JSON.parse(fs.readFileSync(clickFilePath(), 'utf8'))
+    assert.equal(handoff.sessionId, 'session-clicked')
+    assert.ok(Number.isFinite(handoff.at) && Math.abs(Date.now() - handoff.at) < 10000, 'the helper stamps the click time')
+  } else {
+    fs.writeFileSync(clickFilePath(), JSON.stringify({ sessionId: 'session-clicked', at: Date.now() }))
+  }
   answer = await callRoute('/api/finish-notify/click')
   assert.equal(answer.status, 200)
   assert.deepEqual(answer.json, { ok: true, sessionId: 'session-clicked' })

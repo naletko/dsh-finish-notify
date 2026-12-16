@@ -1,7 +1,8 @@
 # dsh-finish-notify
 
 A small DeepSeek Harness plugin: when the agent finishes a turn, the computer
-shows a native system notification. The switch is in **Settings → General →
+shows a native system notification. Clicking it brings DSH forward and opens
+the conversation that finished. The switch is in **Settings → General →
 Notifications** and is called **Notify when a turn ends** («Уведомлять о
 завершении хода» in Russian).
 
@@ -22,9 +23,8 @@ Confirm **Turn-end notification** is enabled in **Plugins → Installed**. If
 the settings row does not appear, reload the window (Cmd+R on macOS) or restart
 DSH.
 
-The plugin was built and installed on DSH Desktop `0.3.0-rc.3` for macOS. Its
-`engines.dsh` range is `^0.3.0-rc.3`; a DSH outside that range refuses the
-bundle.
+The plugin targets DSH Desktop `0.3.0-rc.3`. Its `engines.dsh` range is
+`^0.3.0-rc.3`; a DSH outside that range refuses the bundle.
 
 ## Use
 
@@ -46,7 +46,7 @@ Turning it off only mutes notifications; it does not stop the agent.
 | System | Channel | Note |
 | --- | --- | --- |
 | macOS | bundled helper `macos/DSH Finish Notify.app` → `UNUserNotificationCenter` | The app bundle is in the repository (built on Apple Silicon). On a Mac with another CPU architecture run `bash macos/build.sh` once; it needs Xcode Command Line Tools. On first use macOS asks to allow notifications for **DSH Finish Notify**. |
-| Windows | PowerShell → `ToastNotificationManager` | Registers a per-user AppUserModelID (`DeepSeekHarness.FinishNotify`) on first use. This branch is implemented but was not exercised on the macOS test machine. |
+| Windows | PowerShell → `ToastNotificationManager` → `windows/DSHFinishNotifyClick.exe` on click | Registers a per-user AppUserModelID (`DeepSeekHarness.FinishNotify`) and a per-user `dsh-finish-notify:` URI handler on first use. The repository includes the small .NET Framework click helper and its C# source. |
 | Linux | `notify-send` | Uses the notification daemon already installed on the desktop. Also untested here. |
 
 The notification is sent by the Host, so it can arrive while the DSH window is
@@ -58,12 +58,21 @@ opens Script Editor).
 
 ## Clicking the notification
 
-With the macOS helper, clicking the notification writes the Session id and opens
-`dsh://open`, which brings the DSH window forward. The DSH page picks up the
-pending Session and calls its workspace navigation to open that conversation.
-Clicking a notification for a deleted Session only brings DSH forward.
+Clicking the notification starts a small platform helper:
 
-Windows and Linux notifications do not have a click-to-open handler.
+- On macOS the bundled helper writes the Session id and opens `dsh://open`,
+  which brings the DSH window forward.
+- On Windows the toast uses protocol activation with `dsh-finish-notify:`. The
+  registered click helper writes the same hand-off file, then opens
+  `dsh://open` to restore and focus DSH. This works from Action Center too,
+  because the click time is recorded when the toast is activated.
+
+The DSH page polls the Host's click route, consumes the pending Session id and
+calls its workspace navigation to open that conversation. Clicking a
+notification for a deleted Session only brings DSH forward. Clicking the test
+notification also only brings DSH forward, because it has no Session.
+
+Linux notifications do not have a click-to-open handler.
 
 ## If no banner appears
 
@@ -82,8 +91,10 @@ Windows and Linux notifications do not have a click-to-open handler.
 - It does not know whether you are currently looking at that session, so it
   also notifies when the turn finishes in the conversation on screen.
 - A notification names the session; it does not include reply text.
-- On macOS the banner and the click handoff were verified locally; the Windows
-  and Linux branches were not exercised here.
+- On macOS the banner and the click handoff were verified locally. On Windows
+  the toast protocol activation, click helper, hand-off and Host route are
+  covered by the repository checks and were exercised on Windows with DSH
+  Desktop `0.3.0-rc.3`; Linux was not exercised here.
 
 ## Development
 
@@ -93,4 +104,9 @@ Windows and Linux notifications do not have a click-to-open handler.
 - `cordis.patch.yml` — inserts the Host row `finish-notify`.
 - `macos/FinishNotify.swift` and `macos/build.sh` — the macOS helper source and
   its build script.
+- `windows/DSHFinishNotifyClick.cs` and `windows/build.ps1` — the Windows click
+  helper source and its build script. Rebuild with
+  `powershell -ExecutionPolicy Bypass -File windows/build.ps1` if changed.
+- `windows/show-toast.ps1` — Windows toast markup and per-user protocol
+  registration.
 - `test/check.mjs` — small helper checks.
