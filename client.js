@@ -25,6 +25,10 @@ window.__ModuleLoader__.load({
       'settings.test': 'Show a test notification',
       'settings.testSent': 'Test notification sent. If no banner appears, check notification settings on this computer.',
       'settings.testFailed': 'Could not send the test notification. Check that notifications are allowed on this computer.',
+      'attention.title': 'Notify when input is needed',
+      'attention.description': 'Show a system notification when the agent is waiting for your permission or an answer to a question.',
+      'attention.loadError': 'Could not load this setting. Try reopening Settings.',
+      'attention.saveError': 'Could not save. Please try again.',
     }
     const ru = {
       'settings.title': 'Уведомлять о завершении хода',
@@ -34,6 +38,10 @@ window.__ModuleLoader__.load({
       'settings.test': 'Показать тестовое уведомление',
       'settings.testSent': 'Тестовое уведомление отправлено. Если баннера нет, проверьте уведомления в настройках системы.',
       'settings.testFailed': 'Не удалось отправить тестовое уведомление. Проверьте, что уведомления разрешены на этом компьютере.',
+      'attention.title': 'Уведомлять, когда нужно разрешение или ответ',
+      'attention.description': 'Показывать системное уведомление, когда агент ждёт вашего разрешения или ответа на вопрос.',
+      'attention.loadError': 'Не удалось загрузить настройку. Попробуйте снова открыть Настройки.',
+      'attention.saveError': 'Не удалось сохранить. Попробуйте ещё раз.',
     }
 
     const CSS = [
@@ -184,6 +192,86 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /** Second row: notifications while the agent waits for a permission or an answer. */
+    function AttentionNotifyRow({ t }) {
+      const baseId = useId()
+      const titleId = `${baseId}-title`
+      const descriptionId = `${baseId}-description`
+      const messageId = `${baseId}-message`
+      const [settings, setSettings] = useState({
+        phase: 'loading', attentionEnabled: false, saving: false, failed: false,
+      })
+
+      useEffect(() => {
+        let alive = true
+        const link = new AbortController()
+        void fetch(`${CONFIG_URL}?language=${encodeURIComponent(pageLanguage())}`, {
+          method: 'GET', cache: 'no-store', signal: link.signal,
+        })
+          .then(readJson)
+          .then((data) => {
+            if (alive) {
+              setSettings(prev => ({ ...prev, phase: 'ready', attentionEnabled: data.attentionEnabled === true }))
+            }
+          })
+          .catch(() => {
+            if (alive) setSettings(prev => ({ ...prev, phase: 'error' }))
+          })
+        return () => { alive = false; link.abort() }
+      }, [])
+
+      const toggle = useCallback(() => {
+        if (settings.phase !== 'ready' || settings.saving) return
+        const attentionEnabled = !settings.attentionEnabled
+        setSettings(prev => ({ ...prev, saving: true, failed: false }))
+        void fetch(CONFIG_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ attentionEnabled }),
+        })
+          .then(readJson)
+          .then((data) => {
+            setSettings(prev => ({
+              ...prev, saving: false, attentionEnabled: data.attentionEnabled === true,
+            }))
+          })
+          .catch(() => {
+            setSettings(prev => ({ ...prev, saving: false, failed: true }))
+          })
+      }, [settings.phase, settings.saving, settings.attentionEnabled])
+
+      const busy = settings.phase !== 'ready' || settings.saving
+      const failure = settings.phase === 'error'
+        ? t('attention.loadError')
+        : settings.failed ? t('attention.saveError') : null
+
+      return h(React.Fragment, null,
+        h('style', null, CSS),
+        h('div', { className: 'finish-notify-row' },
+          h('div', { className: 'finish-notify-copy' },
+            h('div', { className: 'finish-notify-title', id: titleId }, t('attention.title')),
+            h('div', { className: 'finish-notify-description', id: descriptionId }, t('attention.description')),
+            h('div', {
+              className: `finish-notify-message ${failure !== null ? 'finish-notify-error' : 'finish-notify-status'}`,
+              id: messageId,
+              role: failure !== null ? 'alert' : undefined,
+              'aria-live': 'polite',
+            }, failure ?? ''),
+          ),
+          h('button', {
+            type: 'button',
+            role: 'switch',
+            'aria-checked': settings.attentionEnabled === true,
+            'aria-labelledby': titleId,
+            'aria-describedby': `${descriptionId} ${messageId}`,
+            className: 'finish-notify-switch',
+            disabled: busy,
+            onClick: toggle,
+          }, h('span', { className: 'finish-notify-thumb', 'aria-hidden': true })),
+        ),
+      )
+    }
+
     return {
       inject: ['slots', 'locale', 'uiWorkspace'],
       apply(ctx) {
@@ -194,6 +282,12 @@ window.__ModuleLoader__.load({
           order: 0,
           locale: NS,
         }, FinishNotifyRow))
+        ctx.slots.inject('settings.general.group.notifications.item', () => ctx.slots.register({
+          name: 'settings.general.group.notifications.item',
+          id: 'finish-notify-attention',
+          order: 1,
+          locale: NS,
+        }, AttentionNotifyRow))
 
         // A notification click leaves a Session id for this page. It may
         // arrive while the window is gaining focus after dsh://open, or while

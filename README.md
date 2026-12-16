@@ -1,10 +1,11 @@
 # dsh-finish-notify
 
-A small DeepSeek Harness plugin: when the agent finishes a turn, the computer
-shows a native system notification. Clicking it brings DSH forward and opens
-the conversation that finished. The switch is in **Settings → General →
-Notifications** and is called **Notify when a turn ends** («Уведомлять о
-завершении хода» in Russian).
+A small DeepSeek Harness plugin: it shows a native system notification when the
+agent finishes a turn, and separately when the agent is waiting for your
+permission or an answer to a question. Clicking a notification brings DSH
+forward and opens that conversation. The switches are in **Settings → General
+→ Notifications**: **Notify when a turn ends** and **Notify when input is
+needed**.
 
 ## Install
 
@@ -29,17 +30,28 @@ The plugin targets DSH Desktop `0.3.0-rc.3`. Its `engines.dsh` range is
 ## Use
 
 1. Open **Settings → General → Notifications**.
-2. Leave **Notify when a turn ends** on (the default).
-3. Press **Show a test notification** (enabled only while the switch is on) to
-   check the operating-system side.
+2. Leave **Notify when a turn ends** («Уведомлять о завершении хода») on — the
+   default. The Host listens for a committed `turn/end` of a top-level session.
+   It stays quiet for subagent sessions and for turns the user aborted. It
+   notifies for a completed turn, an error, a reply cut off at the output
+   limit, and a blocked turn.
+3. Leave **Notify when input is needed** («Уведомлять, когда нужно разрешение
+   или ответ») on — also the default. It notifies when the agent raises an
+   `approval/request` (a tool or action needs your permission) or a
+   `user-questions/request` (the agent asks you a question). The body carries
+   the session title and short context: the tool name and reason for an
+   approval, or the first question.
+4. Press **Show a test notification** (enabled only while the turn-end switch
+   is on) to check the operating-system side for the turn-end path.
 
-The Host listens for a committed `turn/end` of a top-level session. It stays
-quiet for subagent sessions and for turns the user aborted. It notifies for a
-completed turn, an error, a reply cut off at the output limit, and a blocked
-turn.
+These attention notifications are only reminders. They do not approve anything
+and do not show a button to answer inside the notification: the decision or
+answer is still entered in DSH.
 
-The switch is saved in `$DSH_HOME/dsh-finish-notify.json` (`enabled`).
-Turning it off only mutes notifications; it does not stop the agent.
+Both switches are saved in `$DSH_HOME/dsh-finish-notify.json` (`enabled`,
+`attentionEnabled`). Turning either off only mutes those notifications; it
+does not stop the agent. An older state file without `attentionEnabled` starts
+with it on.
 
 ## Where notifications come from
 
@@ -86,11 +98,15 @@ Linux notifications do not have a click-to-open handler.
 
 ## Scope and limits
 
-- It notifies about a **finished turn**. It does not (yet) notify when a turn
-  is waiting for an approval, a plan review, or an answer to a question.
+- It covers two request types only: `approval/request` and
+  `user-questions/request`. Another pending-interaction type is not notified
+  separately.
 - It does not know whether you are currently looking at that session, so it
-  also notifies when the turn finishes in the conversation on screen.
-- A notification names the session; it does not include reply text.
+  also notifies when the turn finishes or a question arrives in the
+  conversation on screen.
+- A turn-end notification names the session; it does not include reply text.
+  An attention notification also carries a short context (tool name/reason or
+  the first question).
 - On macOS the banner and the click handoff were verified locally. On Windows
   the toast protocol activation, click helper, hand-off and Host route are
   covered by the repository checks and were exercised on Windows with DSH
@@ -98,9 +114,9 @@ Linux notifications do not have a click-to-open handler.
 
 ## Development
 
-- `index.js` — Host half: watches session events, serves the notification
-  routes, keeps the state file.
-- `client.js` — browser half: the settings row and the click handoff.
+- `index.js` — Host half: watches turn-end and user-input requests, serves the
+  notification routes, keeps the state file.
+- `client.js` — browser half: the two settings rows and the click handoff.
 - `cordis.patch.yml` — inserts the Host row `finish-notify`.
 - `macos/FinishNotify.swift` and `macos/build.sh` — the macOS helper source and
   its build script.

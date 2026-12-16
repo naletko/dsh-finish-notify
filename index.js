@@ -1,10 +1,11 @@
 /**
  * Finish notification — host half.
  *
- * Watches committed `turn/end` events and raises one native system
- * notification for every top-level session turn that finished. The checkbox is
- * the single `enabled` boolean in `$DSH_HOME/dsh-finish-notify.json`, served
- * to the browser half through two loopback-only routes.
+ * Watches committed `turn/end` events and asks that need the user's input.
+ * Raises one native system notification for a finished turn and, separately,
+ * for a pending approval or question. The two switches live in
+ * `$DSH_HOME/dsh-finish-notify.json` (`enabled`, `attentionEnabled`) and are
+ * served to the browser half through loopback-only routes.
  */
 import { execFile } from 'node:child_process'
 import fs from 'node:fs'
@@ -25,7 +26,7 @@ const MAX_BODY = 16 * 1024
 const MAX_TITLE = 160
 const MAX_TEXT = 500
 const CLICK_TTL_MS = 2 * 60 * 1000
-const DEFAULT_CONFIG = Object.freeze({ enabled: true, language: null })
+const DEFAULT_CONFIG = Object.freeze({ enabled: true, attentionEnabled: true, language: null })
 const MAC_HELPER_PATH = fileURLToPath(new URL(
   './macos/DSH Finish Notify.app/Contents/MacOS/dsh-finish-notify',
   import.meta.url,
@@ -49,6 +50,20 @@ const END_LABELS = {
     error: 'Ошибка ответа',
     'max-tokens': 'Ответ достиг лимита длины',
     blocked: 'Ответ заблокирован',
+  },
+}
+
+/** Copy for requests that are waiting for the user's action, not for a turn ending. */
+const ATTENTION_LABELS = {
+  en: {
+    app: 'DeepSeek Harness',
+    approval: 'Permission needed',
+    question: 'Question waiting',
+  },
+  ru: {
+    app: 'DeepSeek Harness',
+    approval: 'Нужно разрешение',
+    question: 'Нужен ответ',
   },
 }
 
@@ -87,6 +102,9 @@ export function readConfig(file) {
     if (parsed !== null && typeof parsed === 'object') {
       return {
         enabled: typeof parsed.enabled === 'boolean' ? parsed.enabled : DEFAULT_CONFIG.enabled,
+        attentionEnabled: typeof parsed.attentionEnabled === 'boolean'
+          ? parsed.attentionEnabled
+          : DEFAULT_CONFIG.attentionEnabled,
         language: typeof parsed.language === 'string' && parsed.language !== '' ? parsed.language : null,
       }
     }
@@ -118,6 +136,36 @@ export function noticeForTurnEnd(kind, sessionTitle, language = 'en') {
     title: `${labels.app} · ${label}`,
     body: oneLine(sessionTitle, MAX_TEXT) || labels.app,
   }
+}
+
+/** What the notification should say when a Session is waiting for the user. */
+export function noticeForAttention(kind, sessionTitle, detail, language = 'en') {
+  const labels = ATTENTION_LABELS[language] ?? ATTENTION_LABELS.en
+  const label = labels[kind]
+  if (label === undefined) return undefined
+  const body = [oneLine(sessionTitle, MAX_TEXT), oneLine(detail, MAX_TEXT)]
+    .filter(part => part !== '')
+    .join(' — ')
+  return {
+    title: `${labels.app} · ${label}`,
+    body: body || labels.app,
+  }
+}
+
+/** Short, safe context for an approval request: tool name and, when present, its reason. */
+export function approvalDetailOf(request, language = 'en') {
+  if (request === null || typeof request !== 'object') return ''
+  const reason = request.displayReason?.[language] ?? request.reason
+  return [oneLine(request.toolName, 120), oneLine(reason, 200)]
+    .filter(part => part !== '')
+    .join(' — ')
+}
+
+/** Short context for a question request: the first question's text. */
+export function questionDetailOf(request) {
+  const first = Array.isArray(request?.questions) ? request.questions[0] : undefined
+  if (first === null || typeof first !== 'object') return ''
+  return oneLine(first.question ?? first.header, MAX_TEXT)
 }
 
 /** Turn-end outcomes worth a reminder. User aborts and internal markers stay quiet. */
@@ -314,17 +362,34 @@ function languageFromQuery(req) {
 }
 
 /**
- * Host entry. The checkbox is served from this plugin's own state file, so the
- * choice survives restarts without touching the user's profile patch.
+ * Host entry. Both switches are served from this plugin's own state file, so
+ * the choice survives restarts without touching the user's profile patch.
  * @param {import('@deepseek-ai/cordis').Context} ctx - owning host context.
+ * @param {{sendNotification?: typeof sendSystemNotification}} [options] - optional delivery seam for checks.
  */
-export function apply(ctx) {
+export function apply(ctx, options = {}) {
   const file = configFilePath()
   let state = readConfig(file)
+  const sendNotification = typeof options?.sendNotification === 'function'
+    ? options.sendNotification
+    : sendSystemNotification
 
   const save = (next) => {
     writeConfig(file, next)
     state = next
+  }
+
+  const show = (title, body, sessionId) => {
+    try {
+      void Promise.resolve(sendNotification(title, body, {
+        sessionId,
+        clickFile: clickFilePath(),
+      })).catch((error) => {
+        console.warn(`finish-notify: could not show a notification: ${error?.message ?? String(error)}`)
+      })
+    } catch (error) {
+      console.warn(`finish-notify: could not show a notification: ${error?.message ?? String(error)}`)
+    }
   }
 
   ctx.on('session/event', (session, event) => {
@@ -335,13 +400,31 @@ export function apply(ctx) {
     if (!NOTIFIED_OUTCOMES.includes(kind)) return
     const notice = noticeForTurnEnd(kind, sessionTitleOf(ctx, session), state.language ?? 'en')
     if (notice === undefined) return
-    void sendSystemNotification(notice.title, notice.body, {
-      sessionId: String(session.id),
-      clickFile: clickFilePath(),
-    }).catch((error) => {
-      console.warn(`finish-notify: could not show a notification: ${error?.message ?? String(error)}`)
-    })
+    show(notice.title, notice.body, String(session.id))
   })
+
+  const showAttention = (kind, agent, detail) => {
+    if (!state.attentionEnabled) return
+    const session = agent?.session
+    if (session === undefined || session === null) return
+    const notice = noticeForAttention(kind, sessionTitleOf(ctx, session), detail, state.language ?? 'en')
+    if (notice === undefined) return
+    show(notice.title, notice.body, String(session.id))
+  }
+
+  const handleAttention = (kind, detailOf) => (request, next) => {
+    try {
+      showAttention(kind, request?.agent, detailOf(request))
+    } catch (error) {
+      // A notification is a reminder; it must never alter or block the request.
+      console.warn(`finish-notify: could not show a notification: ${error?.message ?? String(error)}`)
+    }
+    return next()
+  }
+
+  ctx.on('approval/request', handleAttention('approval', request =>
+    approvalDetailOf(request, state.language ?? 'en')))
+  ctx.on('user-questions/request', handleAttention('question', questionDetailOf))
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
@@ -361,17 +444,37 @@ export function apply(ctx) {
               // Remembering the language is best-effort; the checkbox still answers.
             }
           }
-          sendJson(res, 200, { ok: true, enabled: state.enabled })
+          sendJson(res, 200, {
+            ok: true,
+            enabled: state.enabled,
+            attentionEnabled: state.attentionEnabled,
+          })
           return
         }
         if (req.method === 'POST' || req.method === 'PUT') {
           const body = await readJsonBody(req)
-          if (body === null || typeof body !== 'object' || typeof body.enabled !== 'boolean') {
-            sendJson(res, 400, { ok: false, error: 'Expected { enabled: boolean }' })
+          if (body === null || typeof body !== 'object') {
+            sendJson(res, 400, { ok: false, error: 'Expected a JSON object' })
             return
           }
-          save({ ...state, enabled: body.enabled })
-          sendJson(res, 200, { ok: true, enabled: state.enabled })
+          const hasEnabled = Object.hasOwn(body, 'enabled')
+          const hasAttentionEnabled = Object.hasOwn(body, 'attentionEnabled')
+          if ((!hasEnabled && !hasAttentionEnabled)
+              || (hasEnabled && typeof body.enabled !== 'boolean')
+              || (hasAttentionEnabled && typeof body.attentionEnabled !== 'boolean')) {
+            sendJson(res, 400, { ok: false, error: 'Expected { enabled?: boolean, attentionEnabled?: boolean }' })
+            return
+          }
+          save({
+            ...state,
+            ...(hasEnabled ? { enabled: body.enabled } : {}),
+            ...(hasAttentionEnabled ? { attentionEnabled: body.attentionEnabled } : {}),
+          })
+          sendJson(res, 200, {
+            ok: true,
+            enabled: state.enabled,
+            attentionEnabled: state.attentionEnabled,
+          })
           return
         }
         sendJson(res, 405, { ok: false, error: `Method ${req.method} is not supported` })

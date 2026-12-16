@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Turn-end notification",
-    "description": "Shows a system notification when the agent finishes a turn: a reply is ready, it failed, or the turn stopped. Click it to return to that conversation. Works while DeepSeek Harness runs in the background. The switch and a test notification are in Settings → General → Notifications."
+    "title": "Turn-end and input-needed notifications",
+    "description": "Shows a system notification when the agent finishes a turn, and optionally when it is waiting for your permission or an answer to a question. Click the banner to open that conversation. Both switches are in Settings → General → Notifications."
   }
 }

@@ -6,8 +6,9 @@ import path from 'node:path'
 import { EventEmitter } from 'node:events'
 import { fileURLToPath } from 'node:url'
 import {
-  apply, clickFilePath, configFilePath, isLocalRequest, noticeForTurnEnd, pickLanguage, readConfig,
-  sendSystemNotification, sessionTitleOf, windowsLaunchUrl, writeConfig,
+  apply, approvalDetailOf, clickFilePath, configFilePath, isLocalRequest, noticeForAttention,
+  noticeForTurnEnd, pickLanguage, questionDetailOf, readConfig, sendSystemNotification,
+  sessionTitleOf, windowsLaunchUrl, writeConfig,
 } from '../index.js'
 
 const windowsToastScriptPath = fileURLToPath(new URL('../windows/show-toast.ps1', import.meta.url))
@@ -19,8 +20,12 @@ const tmpParent = process.platform === 'win32' ? path.dirname(fileURLToPath(impo
 const tmp = fs.mkdtempSync(path.join(tmpParent, 'dsh-finish-notify-test-'))
 try {
   assert.equal(readConfig(path.join(tmp, 'missing.json')).enabled, true)
+  assert.equal(readConfig(path.join(tmp, 'missing.json')).attentionEnabled, true)
+  // A 0.2.x state file has no attentionEnabled field: it must start enabled.
   writeConfig(configFilePath({ DSH_HOME: tmp }), { enabled: false, language: 'ru' })
-  assert.deepEqual(readConfig(configFilePath({ DSH_HOME: tmp })), { enabled: false, language: 'ru' })
+  assert.deepEqual(readConfig(configFilePath({ DSH_HOME: tmp })), {
+    enabled: false, attentionEnabled: true, language: 'ru',
+  })
   assert.equal(configFilePath({ DSH_HOME: tmp }), path.join(tmp, 'dsh-finish-notify.json'))
 
   assert.equal(noticeForTurnEnd('aborted', 'x'), undefined)
@@ -32,6 +37,16 @@ try {
   assert.equal(noticeForTurnEnd('completed', 'x', 'zh').title, 'DeepSeek Harness · Reply finished')
   assert.equal(pickLanguage('ru-RU'), 'ru')
   assert.equal(pickLanguage('de'), 'en')
+
+  assert.equal(noticeForAttention('approval', 'Сессия', 'Bash', 'ru').title, 'DeepSeek Harness · Нужно разрешение')
+  assert.equal(noticeForAttention('approval', 'Сессия', 'Bash', 'ru').body, 'Сессия — Bash')
+  assert.equal(noticeForAttention('question', 'Сессия', 'Где?', 'en').title, 'DeepSeek Harness · Question waiting')
+  assert.equal(noticeForAttention('question', 'Сессия', '', 'en').body, 'Сессия')
+  assert.equal(noticeForAttention('other', 'Сессия', '', 'en'), undefined)
+  assert.equal(approvalDetailOf({ toolName: 'Bash', reason: 'Нужен доступ' }, 'ru'), 'Bash — Нужен доступ')
+  assert.equal(approvalDetailOf({ toolName: 'Bash', displayReason: { en: 'May I?', ru: 'Можно?' } }, 'ru'), 'Bash — Можно?')
+  assert.equal(questionDetailOf({ questions: [{ question: 'Где?' }, { question: 'Что?' }] }), 'Где?')
+  assert.equal(questionDetailOf({}), '')
 
   const titleCtx = { get: () => ({ get: () => ({ title: '  План \n поездки  ' }) }) }
   assert.equal(sessionTitleOf(titleCtx, { header: {} }), 'План поездки')
@@ -94,18 +109,25 @@ try {
   assert.equal(isLocalRequest({ socket: { remoteAddress: '127.0.0.1' }, headers: { host: 'evil.example' } }), false)
   assert.equal(isLocalRequest({ socket: { remoteAddress: '192.168.1.5' }, headers: { host: '127.0.0.1' } }), false)
 
-  // Exercise apply(): both routes register and a GET describes the saved state.
-  // The saved switch is off, so the turn/end probes stay silent for real.
+  // Exercise apply(): all routes register and a GET describes the saved state.
+  // The saved turn-end switch is off, so the turn/end probes stay silent for real.
   process.env.DSH_HOME = tmp
   const routes = new Map()
   const listeners = new Map()
+  const sent = []
+  const fakeSend = async (title, body, options) => {
+    sent.push({ title, body, options })
+    return 'stub'
+  }
   const ctx = {
     on(event, listener) { listeners.set(event, listener) },
     effect(fn) { fn() },
     webServer: { register(route) { routes.set(route.path, route); return () => {} } },
     get(name) { return name === 'sessionTitle' ? { get: () => ({ title: 'Мой чат' }) } : undefined },
   }
-  apply(ctx)
+  apply(ctx, { sendNotification: fakeSend })
+  assert.equal(typeof listeners.get('approval/request'), 'function')
+  assert.equal(typeof listeners.get('user-questions/request'), 'function')
   assert.deepEqual([...routes.keys()].sort(), ['/api/finish-notify/click', '/api/finish-notify/config', '/api/finish-notify/test'])
   listeners.get('session/event')({ id: 's1', header: {} }, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
   listeners.get('session/event')({ id: 's2', header: { origin: 'subagent' } }, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
@@ -131,14 +153,65 @@ try {
 
   let answer = await callRoute('/api/finish-notify/config')
   assert.equal(answer.status, 200)
-  assert.deepEqual(answer.json, { ok: true, enabled: false })
+  assert.deepEqual(answer.json, { ok: true, enabled: false, attentionEnabled: true })
 
   answer = await callRoute('/api/finish-notify/config', { method: 'POST', body: { enabled: true } })
   assert.equal(answer.status, 200)
-  assert.deepEqual(answer.json, { ok: true, enabled: true })
+  assert.deepEqual(answer.json, { ok: true, enabled: true, attentionEnabled: true })
+  assert.equal(readConfig(path.join(tmp, 'dsh-finish-notify.json')).enabled, true)
+
+  const nextResult = Symbol('next-result')
+  let nextCalls = 0
+  const next = async () => { nextCalls += 1; return nextResult }
+  const approvalRequest = {
+    agent: { session: { id: 'session-attention', header: {} } },
+    toolName: 'Bash',
+    reason: 'подтверждение доступа',
+  }
+  assert.equal(await listeners.get('approval/request')(approvalRequest, next), nextResult)
+  assert.equal(nextCalls, 1)
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].title, 'DeepSeek Harness · Нужно разрешение')
+  assert.equal(sent[0].body, 'Мой чат — Bash — подтверждение доступа')
+  assert.equal(sent[0].options.sessionId, 'session-attention')
+  assert.equal(sent[0].options.clickFile, clickFilePath())
+
+  const questionRequest = {
+    agent: { session: { id: 'session-question', header: {} } },
+    questions: [{ id: 'q1', question: 'Какой вариант?' }],
+  }
+  assert.equal(await listeners.get('user-questions/request')(questionRequest, next), nextResult)
+  assert.equal(nextCalls, 2)
+  assert.equal(sent.length, 2)
+  assert.equal(sent[1].title, 'DeepSeek Harness · Нужен ответ')
+  assert.equal(sent[1].body, 'Мой чат — Какой вариант?')
+  assert.equal(sent[1].options.sessionId, 'session-question')
+
+  // A request without an agent has no Session to open, but next() still runs.
+  assert.equal(await listeners.get('user-questions/request')({ questions: [] }, next), nextResult)
+  assert.equal(nextCalls, 3)
+  assert.equal(sent.length, 2)
+
+  answer = await callRoute('/api/finish-notify/config', { method: 'POST', body: { attentionEnabled: false } })
+  assert.equal(answer.status, 200)
+  assert.deepEqual(answer.json, { ok: true, enabled: true, attentionEnabled: false })
+  assert.equal(readConfig(path.join(tmp, 'dsh-finish-notify.json')).attentionEnabled, false)
+  const sentBeforeDisabled = sent.length
+  assert.equal(await listeners.get('approval/request')(approvalRequest, next), nextResult)
+  assert.equal(nextCalls, 4)
+  assert.equal(sent.length, sentBeforeDisabled, 'switched off attention must stay quiet')
+
+  // Saving the first switch keeps the second one untouched.
+  answer = await callRoute('/api/finish-notify/config', { method: 'POST', body: { enabled: true } })
+  assert.deepEqual(answer.json, { ok: true, enabled: true, attentionEnabled: false })
+  assert.equal(readConfig(path.join(tmp, 'dsh-finish-notify.json')).attentionEnabled, false)
+  answer = await callRoute('/api/finish-notify/config', { method: 'POST', body: { attentionEnabled: true } })
+  assert.deepEqual(answer.json, { ok: true, enabled: true, attentionEnabled: true })
   assert.equal(readConfig(path.join(tmp, 'dsh-finish-notify.json')).enabled, true)
 
   answer = await callRoute('/api/finish-notify/config', { method: 'POST', body: { enabled: 'yes' } })
+  assert.equal(answer.status, 400)
+  answer = await callRoute('/api/finish-notify/config', { method: 'POST', body: {} })
   assert.equal(answer.status, 400)
 
   answer = await callRoute('/api/finish-notify/config', { method: 'GET', url: '/api/finish-notify/config?language=ru' })
