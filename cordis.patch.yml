@@ -1,0 +1,3 @@
+- insert:
+    - id: finish-notify
+      name: dsh-finish-notify
