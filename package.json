@@ -1,6 +1,6 @@
 {
   "name": "dsh-finish-notify",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "description": "Sends clickable system notifications when a DSH session finishes a turn or waits for permission or an answer.",
   "license": "MIT",
