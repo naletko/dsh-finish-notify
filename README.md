@@ -24,8 +24,10 @@ Confirm **Turn-end notification** is enabled in **Plugins → Installed**. If
 the settings row does not appear, reload the window (Cmd+R on macOS) or restart
 DSH.
 
-The plugin targets DSH Desktop `0.3.0-rc.3`. Its `engines.dsh` range is
-`^0.3.0-rc.3`; a DSH outside that range refuses the bundle.
+The plugin supports DSH Desktop `0.3.0-rc.3` through `0.4.x`. Its `engines.dsh`
+range is `>=0.3.0-rc.3 <0.5.0-0`; a DSH outside that range refuses the bundle.
+Version 0.3.2 is qualified against DSH `0.4.0-rc.1` and keeps the earlier
+`0.3.0` behaviour.
 
 ## Use
 
